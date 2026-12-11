@@ -14,8 +14,9 @@ Features:
   character folder, in the same format as the inputs below.
 - hud.png in the character folder replaces the emblem.
 - stock_icon_0.png .. stock_icon_<N-1>.png replace the stock icon, one per
-  costume. They share one CI4 texture, so they must have the same shape and
-  only change colors. Missing costumes reuse stock_icon_0.png.
+  costume. They share one CI4 texture (same size; shapes may differ): at most
+  15 different color combinations across costumes. Missing costumes reuse
+  stock_icon_0.png.
 - When stock icons are given, or the character has more costumes than stock
   palettes, the palette array is rebuilt inside character.bin with one entry
   per costume (otherwise extra costumes read garbage palettes).
@@ -196,9 +197,6 @@ class HudIcons:
         if (s + 4) not in int_chain:
             self.reason = "stock palette array pointer is not internal"
             return
-        if int_chain[0] == s + 4:
-            self.reason = "stock palette array pointer heads the reloc chain"
-            return
         self.stock_sprite = _target(main, s)
         self.emblem_sprite = _target(main, s + 8)
         luts = _target(main, s + 4)
@@ -293,7 +291,7 @@ def stock_icon_paths(folder, num_costumes):
 
 
 def replace_stock_icon(icons, char, char_int_start, paths):
-    """paths: one png per costume (same shape, only colors differ).
+    """paths: one png per costume (same size).
     Writes the shared CI4 texture; returns one 16-color palette per costume."""
     imgs = [Image.open(p).convert("RGBA") for p in paths]
     w, h = imgs[0].size
@@ -311,10 +309,12 @@ def replace_stock_icon(icons, char, char_int_start, paths):
     for y in range(h):
         for x in range(w):
             colors = tuple(px[x, y] for px in pxs)
-            if colors[0][3] < 128:
+            # transparency is per costume: a pixel clear in one costume's icon is
+            # 0 in that palette only (index 0: clear in every one)
+            key = tuple(_rgba5551(*c) if c[3] >= 128 else 0 for c in colors)
+            if not any(key):
                 indices.append(0)
                 continue
-            key = tuple(_rgba5551(*c) | 1 for c in colors)
             if key not in keys:
                 keys[key] = len(keys) + 1
             indices.append(keys[key])
@@ -381,17 +381,22 @@ def build_palette_array(icons, char, char_int_start, num_costumes, palettes=None
 
 def patch_main(icons, main, main_int_start, array_offset):
     """Turn FTSprites+4 into an external pointer to the new array in
-    character.bin. Offsets don't move, only reloc links."""
+    character.bin. Offsets don't move, only reloc links.
+    Returns main's internal chain start (the next pointer when FTSprites+4 headed it)."""
     slot = icons.ftsprites + 4
     # unlink from internal chain
     chain = _chain(main, main_int_start)
-    prev = chain[chain.index(slot) - 1]
-    _put_u16(main, prev, _u16(main, slot))
+    if chain[0] == slot:
+        main_int_start = _u16(main, slot) * 4
+    else:
+        prev = chain[chain.index(slot) - 1]
+        _put_u16(main, prev, _u16(main, slot))
     # link into external chain right after the stock sprite pointer
     before = icons.ftsprites
     _put_u16(main, slot, _u16(main, before))
     _put_u16(main, before, slot // 4)
     _set_target(main, slot, array_offset)
+    return main_int_start
 
 
 def insert_reqlist_entry(icons, reqlist_lines):

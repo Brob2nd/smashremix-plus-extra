@@ -24,7 +24,7 @@ from smashremix_extra.file_appender import append_file, get_pointer, update_poin
 from smashremix_extra.rom_util import get_attrib_offset
 from smashremix_extra.file_manager import FileManager
 from smashremix_extra.character.hurtbox import Hurtbox
-from smashremix_extra.character import hud_icons, series_logo
+from smashremix_extra.character import hud_icons, series_logo, sprites
 from smashremix_extra.character.file_offsets import generate_character_file_offsets
 from smashremix_extra.smashremix.kirbyshared import kirby_shared, KirbyJumpConfig
 from smashremix_extra.character.kirby_hat import kirby_hats
@@ -143,6 +143,8 @@ class CharacterProcessor:
         # GFX.<scope>.ID of the extra GFX (gfx/<Name>/ folders), set by the appender before
         # process(); config.yaml gfx: {"<placeholder id>": <Name>} maps moveset GFX commands to them
         self.gfx_ids = {}
+        # GFXProcessor: load-with-character GFX textures (append file)
+        self.gfx_proc = None
         self.items_added = 0
         self.midi_priority_overrides = []
         self.midi_bend_range_overrides = []
@@ -227,7 +229,8 @@ class CharacterProcessor:
         try:
             tris, source = series_logo.load_mesh(original_path)
         except Exception as e:
-            logger.error(f"{character_folder}: can't read the series logo: {e}")
+            logger.error(
+                f"{character_folder}: can't read the series logo: {e}")
             raise
         if tris is not None:
             logger.info(f"{character_folder}: series logo from {source} "
@@ -406,7 +409,8 @@ class CharacterProcessor:
             reqlist_path=f"{output_path}/main_reqlist.txt",
             compression_level=2,
             # (+ the Kirby hat file: kirby_hats added it to the req list, its pointer comes last)
-            extend_reqlist=config.get("extend_main_reqlist", 0) + (1 if has_kirby_hat else 0)
+            extend_reqlist=config.get(
+                "extend_main_reqlist", 0) + (1 if has_kirby_hat else 0)
         )
 
         character_file = FileManager.add_file(
@@ -561,6 +565,14 @@ class CharacterProcessor:
         append_files_str = []
         append_files = []
 
+        # Load-with-character GFX: their textures become one more append file (loaded with the
+        # main file through its reqlist); GFX.asm keeps only the texture block headers.
+        gfx_file = self.gfx_proc.build_character_file(character_folder, output_path) \
+            if self.gfx_proc else None
+        if gfx_file:
+            config["append_files"] = list(config.get("append_files", []) or []) + \
+                [[gfx_file, "3FFFC", "3FFFC"]]
+
         for index, file in enumerate(config.get("append_files", [])):
             if isinstance(file, str):
                 append_files_str.append(file)
@@ -573,6 +585,8 @@ class CharacterProcessor:
                 append_files.append(
                     ExtraFile(file[0], index, tbl_off, file[2], file_id))
                 filename_to_id[file[0]] = file_id
+                if gfx_file and file[0] == gfx_file:
+                    self.gfx_proc.char_file_ids[character_folder] = file_id
 
         shield_pose_int_id = None
         shield_pose_is_external = False
@@ -628,6 +642,25 @@ class CharacterProcessor:
                     if not line.startswith("END OF") and len(line.strip()) > 0:
                         req_list_count += 1
                         compiled_reqlist.write(line)
+
+                # append_files with {load: main}: loaded with the main file (a req list entry for one
+                # more external pointer added to main.bin's chain below; the ASM finds the file with
+                # lbRelocGetStatusBufferFile)
+                if reqlist_file == "main_reqlist.txt":
+                    for _entry in config.get("append_files", []) or []:
+                        if isinstance(_entry, list) and len(_entry) > 3 and \
+                                isinstance(_entry[3], dict) and _entry[3].get("load") == "main":
+                            req_list_count += 1
+                            compiled_reqlist.write(
+                                f"{filename_to_id[_entry[0]]:04X} {_entry[0]}\n")
+                            main_file.extend_reqlist += 1
+
+                # Load-with-character GFX textures: likewise (after the Kirby hat's)
+                if reqlist_file == "main_reqlist.txt" and gfx_file:
+                    req_list_count += 1
+                    compiled_reqlist.write(
+                        f"{self.gfx_proc.char_file_ids[character_folder]:04X} {gfx_file}\n")
+                    main_file.extend_reqlist += 1
 
         # Add the file id of all append_files to main_reqlist_compiled.txt just before the "END OF..." line
         with open(f"{output_path}/main_reqlist.txt", 'r', encoding='utf-8') as af:
@@ -1980,9 +2013,17 @@ class CharacterProcessor:
             './extra_characters/'+character_folder+'/main.bin'), 16)
 
         if hud_palette_array is not None:
-            hud_icons.patch_main(hud_palette_array[0], data,
-                                 int(config["offsets"]["main"][0], 16),
-                                 hud_palette_array[1])
+            int_start = hud_icons.patch_main(
+                hud_palette_array[0],
+                data,
+                int(
+                    config["offsets"]["main"][0],
+                    16
+                ),
+                hud_palette_array[1]
+            )
+            # (the palette array pointer headed the internal chain: main.bin's table offset moves)
+            main_file.internal_file_table_offset = int_start
 
         attr_sounds = {
             "death_fgm": 0xB4,
@@ -2018,6 +2059,7 @@ class CharacterProcessor:
             "cargo_walk_1_cycle": 0x10,
             "cargo_walk_2_cycle": 0x14,
             "cargo_walk_3_cycle": 0x18,
+            "rebound_anim_length": 0x1C,
             "walk_speed_multi": 0x20,
             "traction": 0x24,
             "dash_speed": 0x28,
@@ -2043,8 +2085,8 @@ class CharacterProcessor:
             "shadow_size": 0x7C,
             "push_range_width": 0x80,
             "push_range_x": 0x84,
-            "vs_pause_zoom": 0x8C,
-            "camera_y_offset": 0x90,
+            "camera_offset_y": 0x8C,
+            "closeup_camera_zoom": 0x90,  # zoom for pause / 1P / training close-ups
             "camera_zoom": 0x94,
             "default_camera_zoom": 0x98,
             "ecb_upper_y": 0x9C,
@@ -2052,11 +2094,32 @@ class CharacterProcessor:
             "ecb_bottom_y": 0xA4,
             "ecb_width": 0xA8,
             "ledge_grab_x": 0xAC,
-            "ledge_grab_y": 0xB0
+            "ledge_grab_y": 0xB0,
+            "item_pickup_light_offset_x": 0xC4,
+            "item_pickup_light_offset_y": 0xC8,
+            "item_pickup_light_range_x": 0xCC,
+            "item_pickup_light_range_y": 0xD0,
+            "item_pickup_heavy_offset_x": 0xD4,
+            "item_pickup_heavy_offset_y": 0xD8,
+            "item_pickup_heavy_range_x": 0xDC,
+            "item_pickup_heavy_range_y": 0xE0,
+            "halo_size": 0xEC,  # revival platform size
+            "hit_detect_range_x": 0x290,  # radius where hitbox detection can happen
+            "hit_detect_range_y": 0x294,
+            "hit_detect_range_z": 0x298,
         }
 
         # s32 fields
-        attr_ints = {"num_jumps": 0x64}
+        attr_ints = {
+            "num_jumps": 0x64,
+            "is_metallic": 0x88,           # 1 = gray metal dust when hit instead of sparks
+        }
+
+        # u16 fields (percent)
+        attr_u16 = {
+            "item_throw_vel_scale": 0xE4,
+            "item_throw_damage_scale": 0xE6,
+        }
 
         for attr_name, attr_pos in attr_values.items():
             if attr_name in config.get("attributes", {}):
@@ -2069,6 +2132,11 @@ class CharacterProcessor:
         for attr_name, attr_pos in attr_ints.items():
             if attr_name in config.get("attributes", {}):
                 struct.pack_into(">i", data, attr_offset + attr_pos,
+                                 int(config["attributes"][attr_name]))
+
+        for attr_name, attr_pos in attr_u16.items():
+            if attr_name in config.get("attributes", {}):
+                struct.pack_into(">H", data, attr_offset + attr_pos,
                                  int(config["attributes"][attr_name]))
 
         if config.get("attributes", {}).get("hurtboxes"):
@@ -2205,10 +2273,13 @@ class CharacterProcessor:
                 # Found end of list
                 print(f"Last entry in the External file list: {pos:X}")
 
-                # Calculate how many new entries we need (+ the Kirby hat file's, last)
-                num_new_entries = config.get("extend_main_reqlist", 0) + (1 if has_kirby_hat else 0)
+                # New entries, in req list order: extend_main_reqlist's, the Kirby hat file's, then the
+                # append_files {load: main} and the load-with-character GFX file (main_file.extend_reqlist
+                # counts them all). The loader only loads a req list file an external pointer consumes.
+                num_new_entries = main_file.extend_reqlist
                 if has_kirby_hat:
-                    kirby_hats.main_slot(character_folder, len(data) + 4 * (num_new_entries - 1))
+                    kirby_hats.main_slot(character_folder,
+                                         len(data) + 4 * config.get("extend_main_reqlist", 0))
 
                 if num_new_entries == 0:
                     break
@@ -2254,7 +2325,7 @@ class CharacterProcessor:
             from smashremix_extra.character import attributes as _char_attrs
             _char_attrs.dump_to(f"{output_path}/character_attributes.yaml",
                                 data, attr_offset, attr_values, attr_ints,
-                                attr_sounds)
+                                attr_sounds, attr_u16)
         except Exception as _e:
             logger.warning(
                 f"{character_folder}: character_attributes.yaml skipped ({_e})")
@@ -2317,7 +2388,8 @@ class CharacterProcessor:
                                  f"but there is no gfx/{gfx_name}/config.yaml")
             placeholder = int(str(placeholder), 16)
             if not 0 <= placeholder <= 0x1FF:
-                raise ValueError(f"{character_folder}: GFX placeholder 0x{placeholder:X} must be 0..1FF")
+                raise ValueError(
+                    f"{character_folder}: GFX placeholder 0x{placeholder:X} must be 0..1FF")
             character_gfx_map[placeholder] = self.gfx_ids[scope]
 
         for moveset_folder, moveset_file in [("moveset", m) for m in moveset_files] + \
@@ -2359,9 +2431,11 @@ class CharacterProcessor:
                     word = int.from_bytes(data[pos:pos+4], "big")
                     gfx_id = (word >> 10) & 0x1FF
                     if gfx_id in character_gfx_map:
-                        word = (word & ~(0x1FF << 10)) | (character_gfx_map[gfx_id] << 10)
+                        word = (word & ~(0x1FF << 10)) | (
+                            character_gfx_map[gfx_id] << 10)
                         data[pos:pos+4] = word.to_bytes(4, "big")
-                        logger.info(f"REPLACING GFX: 0x{gfx_id:X} -> 0x{character_gfx_map[gfx_id]:X}")
+                        logger.info(
+                            f"REPLACING GFX: 0x{gfx_id:X} -> 0x{character_gfx_map[gfx_id]:X}")
 
                 # Replace sword trails
                 if command in ["CC"]:
@@ -2399,7 +2473,11 @@ class CharacterProcessor:
             output_path,
             trimmed_heads,
             extra_files_merged_offsets_str,
+            filename_to_id,
         )
+
+        # sprites/*.png -> sprites.asm (<Char>.sprites.<name>.sprite)
+        has_sprites = sprites.build(original_path, output_path)
 
         with open(f"{output_path}/main.asm", 'w', encoding="utf-8") as main_compiled_file:
             appended_movesets = False
@@ -2425,6 +2503,9 @@ class CharacterProcessor:
                         main_compiled_file.write(
                             f'\tinsert kirby_{moveset_file},"kirby_hat/moveset/{moveset_file}.bin"\n')
                     main_compiled_file.write("\n")
+                    if has_sprites:
+                        main_compiled_file.write(
+                            '\tinclude "./sprites.asm"\n\n')
 
                     if len(config.get('sounds', {})) > 0:
                         main_compiled_file.write(
@@ -2455,5 +2536,18 @@ class CharacterProcessor:
 
                     main_compiled_file.write(
                         f'\tChargeSmashAttacks.set_charged_smash_attacks(Character.id.{character_folder.upper()}, charge_smash_frames)\n\n')
+
+                    # CSS / results / data screen model size (Remix menu_zoom table)
+                    menu_size = config.get("attributes", {}).get("menu_size")
+                    if menu_size is not None:
+                        if any("table_patch_start(menu_zoom" in l for l in main_data):
+                            logger.warning(
+                                f"{character_folder}: menu_size ignored, main.asm already patches menu_zoom")
+                        else:
+                            main_compiled_file.write(
+                                "\t// Menu zoom size, auto generated\n"
+                                f"\tCharacter.table_patch_start(menu_zoom, Character.id.{character_folder.upper()}, 0x4)\n"
+                                f"\tfloat32 {float(menu_size)}\n"
+                                "\tOS.patch_end()\n\n")
 
                     appended_movesets = True
